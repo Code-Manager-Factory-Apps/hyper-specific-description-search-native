@@ -1,0 +1,31 @@
+import { invoke } from '@tauri-apps/api/core';
+export interface Item { id:string; title:string; source:string; content:string }
+export interface SearchResult { item:Item; snippet:string; evidence:string[]; confidence:string; score:number }
+export interface SearchResponse { results:SearchResult[]; questions:string[]; no_good_match:boolean }
+export interface AppState { items:Item[]; history:string[] }
+export interface StorageAdapter { load():Promise<AppState>; save(value:AppState):Promise<void> }
+const demo:Item[]=[
+ {id:'demo-1',title:'A Different Sunday',source:'Demo films',content:'A quiet drama follows a baker whose town holds its breath during an unexpected power cut.'},
+ {id:'demo-2',title:'Palm Springs',source:'Demo films',content:'Two wedding guests become trapped in a repeating day in the desert and slowly change how they face it.'},
+ {id:'demo-3',title:"The Clockmaker's Detour",source:'Demo films',content:'A repairer discovers every train platform leads to the same rainy afternoon.'},
+ {id:'demo-4',title:'Letters from the Roof',source:'Demo notes',content:'A note about deadlines: name the next smallest action, set a time, and tell the team early when a date slips.'},
+ {id:'demo-5',title:'Lantern in the Rain',source:'Demo songs',content:'Original hook: We keep a little light alive while the rooftops learn to sing.'},
+ {id:'demo-6',title:'Quiet Orbit',source:'Demo notes',content:'Ideas for a weekend walk: bring a thermos, follow the river path, and leave the phone in a pocket.'},
+ {id:'demo-7',title:'The Blue Hour Map',source:'Demo films',content:'A cartographer searches for a missing street that appears only in the blue hour before dawn.'},
+ {id:'demo-8',title:'Borrowed Weather',source:'Demo songs',content:'Original hook: I borrowed the morning sky and gave the gray clouds back to you.'}
+];
+const native=typeof window!=='undefined' && '__TAURI_INTERNALS__' in window;
+class BrowserStorage implements StorageAdapter {
+ private db?:Promise<IDBDatabase>;
+ private open(){if(!('indexedDB' in window))return Promise.resolve(undefined);return this.db??=(new Promise((resolve,reject)=>{const req=indexedDB.open('recall-library',1);req.onupgradeneeded=()=>req.result.createObjectStore('state');req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error)}));}
+ async load(){try{const db=await this.open();if(!db){const raw=localStorage.getItem('recall-state');return raw?JSON.parse(raw) as AppState:{items:demo,history:[]};}return await new Promise<AppState>((resolve,reject)=>{const req=db.transaction('state','readonly').objectStore('state').get('library');req.onsuccess=()=>resolve((req.result as AppState|undefined)??{items:demo,history:[]});req.onerror=()=>reject(req.error)});}catch{return{items:demo,history:[]}}}
+ async save(value:AppState){const db=await this.open();if(!db){localStorage.setItem('recall-state',JSON.stringify(value));return;}await new Promise<void>((resolve,reject)=>{const tx=db.transaction('state','readwrite');tx.objectStore('state').put(value,'library');tx.oncomplete=()=>resolve();tx.onerror=()=>reject(tx.error)})}
+}
+const browserStorage=new BrowserStorage();
+const stops=new Set(['the','a','an','where','that','this','but','its','is','was','with','about','thing','something','not','and','or','to','of','in','on','it','guy','movie','day']);
+function terms(q:string){const out:string[]=[];for(const w of q.toLowerCase().split(/[^a-z0-9]+/)){if(w.length<3||stops.has(w))continue;const vs=['repeat','repeats','repeating','relive','relives'].includes(w)?['repeat','loop','same']:['deadline','deadlines'].includes(w)?['deadline','date','time']:[w];for(const v of vs)if(!out.includes(v))out.push(v)}return out}
+function lev1(a:string,b:string){if(a===b)return true;if(Math.abs(a.length-b.length)>1)return false;let i=0,j=0,e=0;while(i<a.length&&j<b.length){if(a[i]===b[j]){i++;j++}else{e++;if(e>1)return false;if(a.length>b.length)i++;else if(b.length>a.length)j++;else{i++;j++}}}return e+Number(i<a.length||j<b.length)<=1}
+export function localSearch(state:AppState,q:string,answer?:string):SearchResponse {const words=terms(q+' '+(answer??''));const results:SearchResult[]=[];for(const item of state.items){const hay=`${item.title} ${item.source} ${item.content}`.toLowerCase();const evidence:string[]=[];let score=0;for(const w of words){if(hay.includes(w)){score+=w.length>=7?3:w.length>=4?2:1;evidence.push(w)}else if(hay.split(/[^a-z0-9]+/).some(t=>lev1(t,w))){score++;evidence.push(`${w} (close spelling)`)}}if(score)results.push({item,snippet:item.content.slice(0,180),evidence,confidence:score>=7?'High':score>=4?'Medium':'Low',score})}results.sort((a,b)=>b.score-a.score||a.item.title.localeCompare(b.item.title));for(let i=results.length-1;i>=0;i--)if(results[i].score<3)results.splice(i,1);results.length= Math.min(results.length,10);return{results,questions:words.length<2||(words.length<=3&&results.length>3)?['Was it a film, a song, or a note?','Do you remember a time period or setting?']:[],no_good_match:!results[0]||results[0].score<2}}
+export async function getState():Promise<AppState>{return native?invoke<AppState>('get_state'):browserStorage.load()}
+export async function search(q:string,answer?:string):Promise<SearchResponse>{if(native)return invoke<SearchResponse>('search_library',{query:q,answer:answer??null});const state=await browserStorage.load();const response=localSearch(state,q,answer);state.history=[q,...state.history.filter(x=>x!==q)].slice(0,20);await browserStorage.save(state);return response}
+export async function importText(name:string,text:string):Promise<number>{if(native)return invoke<number>('import_text',{name,text});const state=await browserStorage.load();const clean=text.trim();if(!clean)return 0;const lines=clean.split(/\r?\n/).map(x=>x.trim()).filter(Boolean);let entries:Array<[string,string]>=[];if(lines.length>0&&lines.every(x=>x.includes('|'))){entries=lines.map(x=>{const i=x.indexOf('|');return[x.slice(0,i).trim(),x.slice(i+1).trim()]})}else entries=[[name.replace(/\.[^.]+$/,'' )||'Imported note',clean]];for(const [title,content] of entries)if(title&&content)state.items.push({id:`import-${crypto.randomUUID()}`,title,source:name,content});await browserStorage.save(state);return entries.filter(([a,b])=>a&&b).length}
