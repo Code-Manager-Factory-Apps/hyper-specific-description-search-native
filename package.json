@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "tauri": "tauri",
+    "tauri": "node scripts/native.mjs tauri",
+    "cargo": "node scripts/native.mjs cargo",
     "build": "tsc && vite build",
     "test": "vitest run"
   },
